@@ -28,9 +28,8 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, pyqtSignal
 
-from gui.worker import SyncWorker      # 导入同步工作线程类
-from core.following import get_all_following_usernames  # 获取关注用户列表
-from core.storage import user_dir, list_local_users, get_user_stats, load_cursor  # 存储相关功能
+from gui.worker import SyncWorker, FetchFollowingWorker  # 导入同步工作线程类
+from core.storage import user_dir, list_local_users, get_user_stats, load_stats_cache, load_cursor, save_stats_cache  # 存储相关功能
 from config import MY_CIVITAI_NAME    # 配置的Civitai用户名
 
 
@@ -48,13 +47,14 @@ class UserWidget(QFrame):
     req_download = pyqtSignal(str)       # 请求下载图片的信号，传递用户名
     req_open_folder = pyqtSignal(str)    # 请求打开文件夹的信号，传递用户名
 
-    def __init__(self, username, index=0, parent=None):
+    def __init__(self, username, index=0, parent=None, initial_stats=None):
         """
         初始化用户卡片组件
         参数：
         - username: 用户名
         - index: 用户在列表中的索引，用于实现斑马纹背景
         - parent: 父窗口组件
+        - initial_stats: 初始统计数据 (json_count, file_count)，来自缓存，可选
         """
         super().__init__(parent)
         self.username = username  # 保存用户名
@@ -131,7 +131,39 @@ class UserWidget(QFrame):
         self.btn_dl.clicked.connect(lambda: self.req_download.emit(self.username))
         self.btn_folder.clicked.connect(lambda: self.req_open_folder.emit(self.username))
 
-        self.refresh_stats()  # 刷新统计信息
+        # 初始化游标显示
+        cursor_url = load_cursor(self.username)
+        if cursor_url:
+            self.lbl_cursor.setText(f"游标: {cursor_url}")
+        else:
+            self.lbl_cursor.setText("游标: 无")
+
+        # 优先使用预加载的缓存数据，立即显示（毫秒级，无 IO 阻塞）
+        if initial_stats is not None:
+            j_count, f_count = initial_stats
+            self.lbl_stats.setText(f"Json: {j_count} | 已下载: {f_count}")
+            # 标记缓存可能过期（后台刷新会更新显示）
+            self._stats_dirty = True
+        else:
+            self.lbl_stats.setText("加载中...")
+            self._stats_dirty = True
+
+        # 后台刷新统计数据（异步，不阻塞 UI）
+        # 使用 QTimer.singleShot 让 UI 先完成渲染
+        from PyQt5.QtCore import QTimer
+        QTimer.singleShot(50, self._refresh_stats_bg)
+
+    def _refresh_stats_bg(self):
+        """
+        后台刷新统计（QTimer 调用，不阻塞 UI）
+        获取最新数据后更新缓存。
+        """
+        try:
+            j_count, f_count = get_user_stats(self.username)
+            self.lbl_stats.setText(f"Json: {j_count} | 已下载: {f_count}")
+            self._stats_dirty = False
+        except Exception:
+            self.lbl_stats.setText("统计失败")
 
     def refresh_stats(self):
         """
@@ -193,6 +225,21 @@ class UserWidget(QFrame):
         - count: 当前已获取的JSON记录数
         """
         self.lbl_status.setText(f"正在获取: {count} 条记录...")
+
+    def update_cursor_url(self, url):
+        """
+        更新同步JSON时的当前页面URL显示
+        参数：
+        - url: 当前正在处理的页面URL
+        功能说明：
+        - 将当前页面URL显示在游标标签中
+        - 与refresh_stats复用相同的游标显示逻辑
+        """
+        try:
+            # 显示当前处理的URL
+            self.lbl_cursor.setText(f"游标: {url}")
+        except Exception:
+            pass
 
     def update_progress(self, done, total):
         """
@@ -293,6 +340,7 @@ class MainWindow(QWidget):
         self.workers = {}  # 存储当前运行的工作线程，键为用户名
         self.queue = []  # 任务队列，存储待处理的任务 (用户名, 模式)
         self.is_processing_queue = False  # 队列是否正在处理中
+        self.queue_lock = False  # 队列锁，防止并发修改
 
         self.load_user_list()  # 初始化时加载本地用户列表
 
@@ -305,7 +353,8 @@ class MainWindow(QWidget):
         功能说明：
         - 清空现有的用户卡片和容器布局
         - 调用list_local_users获取本地用户列表
-        - 为每个用户创建并添加UserWidget组件
+        - 预先加载所有统计缓存（毫秒级），避免启动时逐个扫描文件
+        - 为每个用户创建并添加UserWidget组件（传入缓存数据）
         - 更新全局状态信息
         """
         # 清空现有用户卡片：从后往前删除，避免索引问题
@@ -317,19 +366,29 @@ class MainWindow(QWidget):
 
         # 获取本地存储的用户列表
         users = list_local_users()
-        # 为每个用户创建并添加UserWidget
+
+        # 预先加载所有统计缓存（直接读文件，毫秒级完成）
+        # 结构: { username: (json_count, file_count) }
+        stats_cache = {}
+        for u in users:
+            cached = load_stats_cache(u)
+            if cached is not None:
+                stats_cache[u] = cached
+
+        # 为每个用户创建并添加UserWidget（传入缓存数据，立即显示）
         for idx, u in enumerate(users):
-            self.add_user_widget(u, idx)
+            self.add_user_widget(u, idx, stats_cache.get(u))
 
         # 更新全局状态文本
-        self.lbl_global_status.setText(f"加载了 {len(users)} 个用户")
+        self.lbl_global_status.setText(f"加载了 {len(users)} 个用户（缓存已加载，后台刷新中...）")
 
-    def add_user_widget(self, username, index=0):
+    def add_user_widget(self, username, index=0, initial_stats=None):
         """
         添加单个用户卡片到界面
         参数：
         - username: 用户名
         - index: 用户在列表中的索引，用于实现斑马纹背景
+        - initial_stats: 初始统计数据 (json_count, file_count)，来自预加载的缓存
         功能说明：
         - 检查用户是否已存在，避免重复添加
         - 创建UserWidget实例并设置信号连接
@@ -339,8 +398,8 @@ class MainWindow(QWidget):
         if username in self.user_widgets:
             return
 
-        # 创建UserWidget实例
-        w = UserWidget(username, index)
+        # 创建UserWidget实例，传入预加载的缓存数据
+        w = UserWidget(username, index, initial_stats)
         # 连接用户组件的信号到相应的处理函数
         w.req_sync_json.connect(self.handle_sync_json)
         w.req_download.connect(self.handle_download)
@@ -353,36 +412,32 @@ class MainWindow(QWidget):
         """
         通过API获取关注的用户列表
         功能说明：
-        - 调用core.following中的get_all_following_usernames函数
+        - 在后台线程中调用 get_all_following_usernames，避免 UI 冻结
         - 为每个关注的用户创建本地目录
         - 刷新用户列表显示
         - 处理成功和失败情况并显示消息框
         """
-        # 更新全局状态文本
-        self.lbl_global_status.setText("正在通过 API 获取关注列表...")
-        QApplication.processEvents()  # 强制刷新UI显示，确保用户看到状态更新
+        # 创建后台工作线程获取关注列表
+        self.fetch_worker = FetchFollowingWorker(MY_CIVITAI_NAME)
 
-        try:
-            # 获取当前用户关注的所有用户名
-            names = get_all_following_usernames(MY_CIVITAI_NAME)
-            new_count = 0
+        def on_finished(names):
+            # 创建用户目录
             for n in names:
-                # user_dir函数内部会自动创建用户目录
-                path = user_dir(n)
-                # 简单判断是否是新创建的用户
-                # （如果之前没有data.json文件且没有子目录，可视为新用户）
-                # 这里为了简单直接根据names刷新列表
-
+                user_dir(n)
             # 刷新用户列表显示
             self.load_user_list()
             # 显示成功消息框
             QMessageBox.information(self, "完成", f"已同步关注列表。\n当前总计关注用户: {len(names)}")
-        except Exception as e:
-            # 显示错误消息框
-            QMessageBox.critical(self, "错误", f"获取失败: {str(e)}")
+            self.lbl_global_status.setText("Ready.")
 
-        # 恢复默认状态文本
-        self.lbl_global_status.setText("Ready.")
+        def on_error(err):
+            QMessageBox.critical(self, "错误", f"获取失败:\n{err}")
+            self.lbl_global_status.setText("Ready.")
+
+        self.fetch_worker.finished.connect(on_finished)
+        self.fetch_worker.error.connect(on_error)
+        self.fetch_worker.start()
+        self.lbl_global_status.setText("正在通过 API 获取关注列表...")
 
     def handle_open_folder(self, username):
         """
@@ -521,6 +576,7 @@ class MainWindow(QWidget):
                 # 如果来自队列，标记队列未在处理并继续处理下一个任务
                 self.is_processing_queue = False
                 self.process_queue()
+            # 如果不是来自队列（用户手动点击），不启动新线程，直接返回
             return
 
         # 如果用户卡片存在，设置其为运行状态
@@ -531,18 +587,21 @@ class MainWindow(QWidget):
         worker = SyncWorker(username, mode)
         # 连接工作线程的日志信号到全局状态标签
         worker.log.connect(lambda msg: self.lbl_global_status.setText(f"[{username}] {msg}"))
+        # 连接工作线程的日志消息信号到全局状态标签
+        worker.log_msg.connect(lambda msg: self.lbl_global_status.setText(f"[{username}] {msg}"))
 
         # 如果用户卡片存在，连接工作线程的进度信号
         if username in self.user_widgets:
             w = self.user_widgets[username]
             worker.progress.connect(w.update_progress)  # 进度更新信号
             worker.json_count_update.connect(w.update_json_count)  # JSON数量更新信号
+            worker.current_page_update.connect(w.update_cursor_url)  # 当前页面URL更新信号
             worker.data_updated.connect(w.refresh_stats)  # 数据更新后刷新统计信号
 
         # 连接工作线程完成信号
         worker.finished.connect(lambda: self.on_worker_finished(username, is_queue))
-        # 连接工作线程错误信号（仅打印到控制台）
-        worker.error.connect(lambda err: print(f"Error {username}: {err}"))
+        # 连接工作线程错误信号，显示错误消息框
+        worker.error.connect(lambda err: QMessageBox.critical(self, "任务错误", f"[{username}] 任务失败:\n{err}"))
 
         # 保存工作线程引用
         self.workers[username] = worker

@@ -30,53 +30,53 @@ def get_all_following_usernames(username):
 
     # 创建会话对象，优化网络请求性能
     session = requests.Session()
-    
-    # 构建请求头，模拟浏览器访问
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Accept": "application/json",  # 接收JSON格式响应
-        "Referer": f"https://civitai.com/user/{username}/following",  # 模拟从用户关注页面发起请求
-        "x-trpc-source": "react",  # 标识请求来源为React前端
-    }
 
-    # 如果配置了API密钥，则添加认证头
-    if CIVITAI_API_KEY:
-        headers["Authorization"] = f"Bearer {CIVITAI_API_KEY}"
-
-    # 将请求头应用到会话
-    session.headers.update(headers)
-
-    # 循环获取所有分页数据
-    while True:
-        # 1. 构造tRPC API的查询参数
-        inner_query = {
-            "username": username,  # 目标用户名
-            "type": "following",  # 获取关注列表类型
-            "page": page,  # 当前页码
-            "limit": 50  # 每页获取50条记录
+    try:
+        # 构建请求头，模拟浏览器访问
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept": "application/json",  # 接收JSON格式响应
+            "Referer": f"https://civitai.com/user/{username}/following",  # 模拟从用户关注页面发起请求
+            "x-trpc-source": "react",  # 标识请求来源为React前端
         }
 
-        # 2. 关键修复：适配tRPC Batch模式要求
-        # tRPC Batch协议要求input必须是键为"0"的对象，格式为{"0": {"json": {...}}}
-        payload = {
-            "0": {
-                "json": inner_query
+        # 如果配置了API密钥，则添加认证头
+        if CIVITAI_API_KEY:
+            headers["Authorization"] = f"Bearer {CIVITAI_API_KEY}"
+
+        # 将请求头应用到会话
+        session.headers.update(headers)
+
+        # 循环获取所有分页数据
+        while True:
+            # 1. 构造tRPC API的查询参数
+            inner_query = {
+                "username": username,  # 目标用户名
+                "type": "following",  # 获取关注列表类型
+                "page": page,  # 当前页码
+                "limit": 50  # 每页获取50条记录
             }
-        }
 
-        # 3. 将请求负载转换为紧凑JSON字符串并进行URL编码
-        input_str = json.dumps(payload, separators=(',', ':'))  # 使用紧凑格式减少字符数
-        # 使用quote进行URL编码，避免urlencode产生的input=前缀
-        encoded_input = urllib.parse.quote(input_str, safe='')
+            # 2. 关键修复：适配tRPC Batch模式要求
+            # tRPC Batch协议要求input必须是键为"0"的对象，格式为{"0": {"json": {...}}}
+            payload = {
+                "0": {
+                    "json": inner_query
+                }
+            }
 
-        # 4. 构造完整的请求URL
-        # 添加batch=1参数标识这是一个批量请求
-        full_url = f"{endpoint}?batch=1&input={encoded_input}"
+            # 3. 将请求负载转换为紧凑JSON字符串并进行URL编码
+            input_str = json.dumps(payload, separators=(',', ':'))  # 使用紧凑格式减少字符数
+            # 使用quote进行URL编码，避免urlencode产生的input=前缀
+            encoded_input = urllib.parse.quote(input_str, safe='')
 
-        # 打印当前获取进度
-        print(f"[FETCH] Page {page}...")
+            # 4. 构造完整的请求URL
+            # 添加batch=1参数标识这是一个批量请求
+            full_url = f"{endpoint}?batch=1&input={encoded_input}"
 
-        try:
+            # 打印当前获取进度
+            print(f"[FETCH] Page {page}...")
+
             # 发送GET请求，设置20秒超时
             response = session.get(full_url, timeout=20)
 
@@ -125,6 +125,10 @@ def get_all_following_usernames(username):
             # 捕获并打印所有异常
             print(f"API请求失败: {e}")
             raise e  # 重新抛出异常，让调用者处理
+
+    finally:
+        # 确保 Session 在任何情况下都能正确关闭，避免连接泄漏
+        session.close()
 
     # 去重并排序最终结果
     final_list = sorted(list(set(all_usernames)))

@@ -121,3 +121,36 @@ class SyncWorker(QThread):
             self.error.emit(traceback.format_exc())
             # 发送任务完成信号，避免UI一直等待
             self.finished.emit()
+
+
+class FetchFollowingWorker(QThread):
+    """
+    获取关注用户列表的后台工作线程
+    功能说明：
+    - 在后台线程中调用 get_all_following_usernames，避免阻塞 UI
+    - 通过信号槽机制与UI线程通信，提供结果和错误反馈
+    """
+    # 定义信号
+    finished = pyqtSignal(list)  # 完成信号，传递用户名列表
+    error = pyqtSignal(str)      # 错误信号，传递异常信息
+
+    def __init__(self, username, parent=None):
+        """
+        初始化工作线程
+        参数：
+        - username: 要查询的 Civitai 用户名
+        """
+        super().__init__(parent)
+        self.username = username
+
+    def run(self):
+        """
+        线程运行方法：在后台线程中获取关注用户列表
+        """
+        try:
+            from core.following import get_all_following_usernames
+            names = get_all_following_usernames(self.username)
+            self.finished.emit(names)
+        except Exception:
+            import traceback
+            self.error.emit(traceback.format_exc())

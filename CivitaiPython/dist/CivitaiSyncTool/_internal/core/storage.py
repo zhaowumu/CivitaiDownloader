@@ -1,7 +1,38 @@
 import json
 import os
+import re
 from pathlib import Path
 from config import DATA_ROOT
+
+
+def validate_username(username):
+    """
+    验证用户名是否合法
+    
+    功能说明：
+    - 检查用户名是否为空
+    - 检查用户名长度
+    - 检查是否包含非法字符
+    
+    参数：
+    username (str): 用户名
+    
+    返回：
+    bool: 用户名是否合法
+    """
+    if not username or not isinstance(username, str):
+        return False
+    
+    # 检查长度
+    if len(username) < 1 or len(username) > 50:
+        return False
+    
+    # 检查是否包含非法字符（允许字母、数字、下划线、连字符、点号、@符号）
+    pattern = r'^[a-zA-Z0-9_.@-]+$'
+    if not re.match(pattern, username):
+        return False
+    
+    return True
 
 
 def user_dir(username):
@@ -12,13 +43,21 @@ def user_dir(username):
     - 根据用户名构建本地存储路径
     - 自动创建不存在的目录（包括父目录）
     - 如果目录已存在，不会抛出异常
+    - 包含输入验证
     
     参数：
     username (str): 用户名
     
     返回：
     Path: 用户存储目录的Path对象
+    
+    异常：
+    ValueError: 当用户名无效时抛出
     """
+    # 验证用户名
+    if not validate_username(username):
+        raise ValueError(f"无效的用户名: {username}")
+    
     # 构建用户目录路径：DATA_ROOT/username
     path = Path(DATA_ROOT) / username
     # 创建目录（如果不存在），parents=True表示创建所有必要的父目录
@@ -154,37 +193,92 @@ def save_cursor(username, url):
     path.write_text(url or "", encoding="utf-8")
 
 
+def _stats_cache_path(username):
+    """返回统计缓存文件路径：user_dir/stats_cache.json"""
+    return user_dir(username) / "stats_cache.json"
+
+
+def save_stats_cache(username, json_count, file_count):
+    """
+    保存统计缓存到文件，避免每次启动都重新扫描文件系统。
+
+    缓存结构：{"json_count": N, "file_count": N, "mtime": <data.json修改时间戳>}
+    """
+    cache_file = _stats_cache_path(username)
+    # 以 data.json 的 mtime 作为缓存有效性依据
+    data_path = user_dir(username) / "data.json"
+    mtime = data_path.stat().st_mtime if data_path.exists() else 0.0
+    cache = {
+        "json_count": json_count,
+        "file_count": file_count,
+        "mtime": mtime,
+    }
+    with open(cache_file, "w", encoding="utf-8") as f:
+        json.dump(cache, f, ensure_ascii=False)
+
+
+def load_stats_cache(username):
+    """
+    尝试加载统计缓存。
+
+    返回：
+        tuple (json_count, file_count) 或 None（缓存不存在或 data.json 已更新）
+    """
+    cache_file = _stats_cache_path(username)
+    if not cache_file.exists():
+        return None
+
+    data_path = user_dir(username) / "data.json"
+    data_mtime = data_path.stat().st_mtime if data_path.exists() else 0.0
+
+    try:
+        with open(cache_file, "r", encoding="utf-8") as f:
+            cache = json.load(f)
+        # data.json 发生变化则缓存失效
+        if cache.get("mtime", -1) != data_mtime:
+            return None
+        return cache["json_count"], cache["file_count"]
+    except Exception:
+        return None
+
+
 def get_user_stats(username):
     """
-    计算并返回用户的统计信息
-    
-    功能说明：
-    - 获取JSON文件中的图片记录数量
-    - 统计本地实际存在的图片文件数量
-    - 支持多种图片和视频格式
-    
-    参数：
-    username (str): 用户名
-    
+    获取用户的统计信息，优先从缓存读取，缓存失效时重新统计。
+
+    流程：
+    1. 读取 data.json，获取 json_count（总是很快）
+    2. 尝试从 stats_cache.json 读取 file_count（毫秒级）
+    3. 若缓存失效，扫描文件系统并更新缓存
+
     返回：
     tuple: (JSON记录数, 本地实际文件数)
     """
-    # 1. 获取JSON中的图片记录数量
+    # 1. 获取 JSON 中的图片记录数量（总是很快）
     data = load_json(username)
     json_count = len(data)
 
-    # 2. 统计文件夹下实际存在的图片文件数量
+    # 2. 尝试使用缓存的 file_count
+    cached = load_stats_cache(username)
+    if cached is not None:
+        # 缓存命中：json_count 取最新值，file_count 用缓存
+        # （file_count 可能在下载过程中变化，但下次启动会刷新）
+        return json_count, cached[1]
+
+    # 3. 缓存失效，重新统计文件数
     path = user_dir(username)
     file_count = 0
-    # 定义有效的图片和视频文件扩展名
     valid_exts = {'.jpg', '.jpeg', '.png', '.webp', '.mp4', '.gif'}
 
-    # 递归查找所有文件
     if path.exists():
-        for p in path.rglob("*"):  # 递归遍历所有子目录和文件
-            # 如果是文件且扩展名在有效列表中
-            if p.is_file() and p.suffix.lower() in valid_exts:
-                file_count += 1
+        for dirpath, dirnames, filenames in os.walk(path):
+            for fname in filenames:
+                if fname in ('data.json', 'cursor.txt', 'stats_cache.json'):
+                    continue
+                ext = os.path.splitext(fname)[1].lower()
+                if ext in valid_exts:
+                    file_count += 1
 
-    # 返回(JSON记录数, 本地实际文件数)
+    # 4. 更新缓存
+    save_stats_cache(username, json_count, file_count)
     return json_count, file_count

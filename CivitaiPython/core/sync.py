@@ -129,7 +129,7 @@ class CivitaiSyncManager:
             self._log(f"[同步] 开始同步游标: {url}")
 
             last_url = None
-            total_images = len(merged)
+            total_images = 0  # 重置为 0，每页累加，避免旧数据量混入
             start_time = time.time()  # 记录开始时间
 
             # 循环获取所有分页数据
@@ -145,10 +145,10 @@ class CivitaiSyncManager:
                 # 在请求之前先发送当前URL状态
                 if self.on_page_update:
                     self.on_page_update(url)
-                
+
                 retry_count = 0
                 success = False
-                
+
                 # 尝试获取当前页，支持重试
                 while retry_count < max_retries and not success:
                     try:
@@ -172,6 +172,10 @@ class CivitaiSyncManager:
                             save_cursor(self.username, url)
                             save_json(self.username, merged)
                             return merged
+
+                # 如果所有重试均失败，跳出循环，避免访问未赋值的 resp
+                if not success:
+                    break
 
                 # 解析JSON响应数据
                 data = resp.json()
@@ -211,6 +215,8 @@ class CivitaiSyncManager:
                 time.sleep(REQUEST_DELAY)
 
         self._log(f"[同步] 合并后的json数据数量: {len(merged)}")
+        # 全量同步完成后清空游标，允许下次从第一页重新开始
+        save_cursor(self.username, None)
         # 返回合并后的数据
         return merged
 

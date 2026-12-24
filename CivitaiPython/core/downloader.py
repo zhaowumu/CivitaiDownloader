@@ -47,8 +47,10 @@ def _download_one(username, info, max_retries=3):
     path = folder / f"{img_id}.{ext}"
 
     tmp_path = path.with_suffix(path.suffix + ".part")
-    # 如果文件已存在，跳过下载
+    # 如果文件已存在，跳过下载，同时清理可能的 .part 残片
     if path.exists():
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
         return True
 
     # 重试循环

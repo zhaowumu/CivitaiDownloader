@@ -1,10 +1,11 @@
 import requests
+import time
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from config import DATA_ROOT, MAX_WORKERS
+from config import DATA_ROOT, MAX_WORKERS, REQUEST_DELAY
 
 
-def _download_one(username, info):
+def _download_one(username, info, max_retries=3):
     """
     下载单个图片到本地
     
@@ -13,10 +14,15 @@ def _download_one(username, info):
     - 自动创建存储目录（基于用户名和NSFW级别）
     - 跳过已存在的文件
     - 设置合理的超时时间和用户代理
+    - 支持自动重试机制，避免网络波动导致下载失败
     
     参数：
     username (str): 用户名，用于构建存储路径
     info (dict): 图片信息字典，包含url、id、nsfwLevel等字段
+    max_retries (int): 最大重试次数，默认3次
+    
+    返回：
+    bool: 下载是否成功
     """
     # 获取图片下载URL
     url = info["url"]
@@ -27,7 +33,11 @@ def _download_one(username, info):
 
     # 从URL中提取文件扩展名
     # 处理逻辑：先去掉URL参数(?)，再取最后一个点(.)后的部分
-    ext = url.split("?")[0].split(".")[-1]
+    # 提取扩展名，带兜底
+    ext = url.split("?")[0].rsplit(".", 1)[-1]
+    if "/" in ext:
+        ext = "jpg"
+
     # 构建存储目录路径：DATA_ROOT/username/NSFW级别
     folder = Path(DATA_ROOT) / username / sub
     # 确保目录存在，如果不存在则创建
@@ -35,22 +45,63 @@ def _download_one(username, info):
 
     # 构建完整的文件路径：DATA_ROOT/username/NSFW级别/图片ID.扩展名
     path = folder / f"{img_id}.{ext}"
-    # 如果文件已存在，跳过下载
+
+    tmp_path = path.with_suffix(path.suffix + ".part")
+    # 如果文件已存在，跳过下载，同时清理可能的 .part 残片
     if path.exists():
-        return
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        return True
 
-    # 发送HTTP GET请求下载图片
-    r = requests.get(
-        url,
-        timeout=60,  # 设置60秒超时
-        headers={"User-Agent": "Mozilla/5.0"}  # 设置用户代理，模拟浏览器访问
-    )
-    # 检查响应状态码，如果不是200则抛出异常
-    r.raise_for_status()
+    # 重试循环
+    for attempt in range(max_retries):
+        try:
+            # 发送HTTP GET请求下载图片
+            with requests.get(
+                url,
+                timeout=60,
+                headers={"User-Agent": "Mozilla/5.0"},
+                stream=True,
+            ) as r:
+                r.raise_for_status()
 
-    # 将图片内容写入文件
-    with open(path, "wb") as f:
-        f.write(r.content)
+                with open(tmp_path, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=8192):
+                        if chunk:
+                            f.write(chunk)
+
+            # 下载完成后原子替换
+            tmp_path.replace(path)
+            return True
+
+        except requests.exceptions.ConnectionError as e:
+            # 连接错误，重试
+            if attempt < max_retries - 1:
+                wait_time = REQUEST_DELAY * (attempt + 1)  # 递增等待时间
+                print(f"[下载重试] {img_id} (尝试 {attempt + 1}/{max_retries}): {e}")
+                time.sleep(wait_time)
+            else:
+                print(f"[下载失败] {img_id}: 连接被远程主机关闭 - {e}")
+
+        except requests.exceptions.RequestException as e:
+            # 网络 / HTTP 错误
+            if attempt < max_retries - 1:
+                wait_time = REQUEST_DELAY * (attempt + 1)
+                print(f"[下载重试] {img_id} (尝试 {attempt + 1}/{max_retries}): {e}")
+                time.sleep(wait_time)
+            else:
+                print(f"[下载失败] {img_id}: {e}")
+
+        except Exception as e:
+            # 文件系统 / 权限 / 其他异常
+            print(f"[写入失败] {img_id}: {e}")
+            break
+
+    # 清理残留的临时文件
+    if tmp_path.exists():
+        tmp_path.unlink(missing_ok=True)
+
+    return False
 
 
 def download_all(username, need_list, progress_cb=None):
@@ -82,9 +133,14 @@ def download_all(username, need_list, progress_cb=None):
         ]
 
         # 遍历已完成的任务
-        for _ in as_completed(futures):
-            # 已完成数量加1
-            done += 1
+        for future in as_completed(futures):
+            try:
+                result = future.result()
+                if result:
+                    done += 1
+            except Exception:
+                pass
+
             # 如果提供了进度回调，发送当前进度
             if progress_cb:
                 progress_cb(done, total)
